@@ -22,9 +22,9 @@
       type = lib.types.str;
       description = "Organization domain (e.g., halogenos.org)";
     };
-    mailDomain = lib.mkOption {
-      type = lib.types.str;
-      description = "Mail server domain (e.g., mail.halogenos.org)";
+    mailDomains = lib.mkOption {
+      type = lib.types.nonEmptyListOf lib.types.str;
+      description = "Mail server hostnames, canonical one first (e.g., mail.halogenos.org)";
     };
     webmailDomain = lib.mkOption {
       type = lib.types.str;

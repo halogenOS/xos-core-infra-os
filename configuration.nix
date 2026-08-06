@@ -23,7 +23,7 @@ in
     foundrixModules.services.nftables-dns
     foundrixModules.config.networking.controlled-egress-firewall
     foundrixModules.services.zitadel
-    # foundrixModules.services.stalwart
+    foundrixModules.services.stalwart
     # foundrixModules.services.webmail
     ./home.nix
     ./caddy.nix
@@ -237,13 +237,23 @@ in
     ];
   };
 
-  # # Stalwart mail server
-  # foundrix.services.stalwart = {
-  #   enable = true;
-  #   domain = config.custom.mailDomain;
-  #   webmailDomain = config.custom.webmailDomain;
-  #   acme.eabCredentialsFile = config.custom.zerosslEabFile;
-  # };
+  # Stalwart mail server
+  foundrix.services.stalwart = {
+    enable = true;
+    domains = config.custom.mailDomains;
+    acme.eabCredentialsFile = config.custom.zerosslEabFile;
+    # Admins pick an account on the self-service page and mint app passwords
+    # for it via Zitadel impersonation — which is also what provisions the
+    # mailbox: a Stalwart principal exists only once it first authenticates.
+    selfService.adminProvisioning = true;
+  };
+
+  # nixpkgs option, not foundrix — the module asserts on it.
+  services.stalwart.stateVersion = "26.05";
+
+  # The 50 MiB default fails whole accounts during imapsync on large
+  # attachments. Stalwart counts binary units even where its UI says MB.
+  services.stalwart.settings.imap.request.max-size = 2147483648;
 
   # # TMail webmail
   # foundrix.services.webmail = {
