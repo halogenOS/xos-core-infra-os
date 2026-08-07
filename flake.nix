@@ -54,6 +54,57 @@
           platformModule = foundrix.nixosModules.hardware.platform.x86_64;
         };
       };
+      packages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          # The scripts are run by hand, so nothing in a system closure carries
+          # their dependencies. Wrapping them means the tools come with the
+          # tool rather than having to be present on whichever machine runs it.
+          script =
+            {
+              name,
+              file,
+              runtimeInputs,
+              permissions,
+            }:
+            pkgs.writeShellApplication {
+              inherit name runtimeInputs;
+              text = ''
+                exec deno run ${lib.concatStringsSep " " permissions} ${file} "$@"
+              '';
+            };
+        in
+        {
+          migrate-imap = script {
+            name = "migrate-imap";
+            file = ./scripts/migrate-imap.ts;
+            runtimeInputs = [
+              pkgs.deno
+              pkgs.imapsync
+            ];
+            permissions = [
+              "--allow-read"
+              "--allow-write"
+              "--allow-env"
+              "--allow-run"
+              "--allow-net"
+            ];
+          };
+          setup-dns = script {
+            name = "setup-dns";
+            file = ./scripts/setup-dns.ts;
+            runtimeInputs = [ pkgs.deno ];
+            permissions = [
+              "--allow-net"
+              "--allow-env"
+              "--allow-read"
+              "--allow-write"
+            ];
+          };
+        }
+      );
+
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt-rfc-style);
     };
 }

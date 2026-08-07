@@ -11,33 +11,65 @@ Modes:
   apply    Upsert records via Cloudflare API (requires CF_API_TOKEN)
 
 Options:
+  --domain <org|all> Address domain to act on, or "all" for every one
+                     configured. REQUIRED — there is no default, because
+                     apply writes to whichever zone it is handed.
+  --infra-only       Only records that make the host reachable and
+                     certifiable (A/AAAA, _mta-sts, autodiscover/dav SRV).
+                     Excludes everything that moves live mail: MX, SPF,
+                     DMARC, TLSRPT, DKIM and the client SRV records. Use
+                     this to stand a server up beside a running one; drop
+                     the flag when you actually cut over.
+  --dkim-only        Only the DKIM records. Safe to publish before a
+                     cutover: a DKIM record authorises signatures, it does
+                     not route anything. Mutually exclusive with
+                     --infra-only.
+  --no-mta-sts       Everything except the _mta-sts TXT. Use for the cutover
+                     itself: the MX can move and be proven before senders are
+                     told to enforce a policy that names only the new server.
+                     Publish it afterwards by re-running without this flag.
+  --dry-run          apply mode only: print the add/update/delete plan
+                     without writing to Cloudflare or Hetzner.
   --config <path>    Path to TOML config file (default: dns.toml)
   --env <path>       Path to .env file (default: .env)
   --ipv4 <ip>        Override server IPv4 address
   --ipv6 <ip>        Override server IPv6 address
 
 Config file (dns.toml):
-  [domain]
-  org = "halogenos.org"
-  mail = "mail.halogenos.org"       # default: mail.<org>
-  sso = "sso.halogenos.org"         # default: sso.<org>
-  webmail = "webmail.halogenos.org"  # default: webmail.<org>
+  One [domain.<name>] table per address domain — the part after the @ in a
+  mailbox. The mail hostname is a separate thing and defaults to mail.<org>.
+  Server, Stalwart and Hetzner settings are shared: one host answers for
+  every domain.
+
+  [domain.example-com]
+  org = "example.com"
+  mail = "mail.example.com"         # default: mail.<org>
+  sso = "sso.example.com"           # optional, omit if this domain has none
+  webmail = "webmail.example.com"   # optional, omit if there is no webmail
+  dkim_ed25519 = "tyzj..."          # optional, see [dkim] note below
+  dkim_rsa = "MIIBIj..."
 
   [server]
   ipv4 = "1.2.3.4"
   ipv6 = "2001:db8::1"              # optional
 
-  [dkim]
-  ed25519 = "tyzj..."               # public key only (no v=DKIM1 prefix)
-  rsa = "MIIBIj..."                 # public key only
-
   [stalwart]
-  url = "https://mail.halogenos.org"
-  token = "..."
-  cookie = "..."                    # optional
+  url = "https://mail.example.com"  # or http://127.0.0.1:8443 over an SSH
+                                    # tunnel, which bypasses oauth2-proxy
+  token = "..."                     # Bearer token, OR:
+  adminPassword = "..."             # fallback-admin password (Basic auth),
+                                    # usually via STALWART_ADMIN_PASSWORD
+  cookie = "..."                    # optional, only for the public URL
 
   [hetzner]
-  server = "xos-core-infra-prod"    # server name for IP auto-detection + PTR
+  server = "core-infra-prod"        # server name for IP auto-detection + PTR
+
+DKIM:
+  With [stalwart] url + token set, DKIM records are fetched from the live
+  server per domain, which is the normal path. The dkim_* keys above are
+  only for printing records before the server exists. A global [dkim] table
+  is accepted when exactly ONE domain is configured; with several it is
+  refused, since one domain's key must never be published under another.
 
 Environment files (.env, .env.local):
   CF_API_TOKEN=...
@@ -123,6 +155,11 @@ interface Config {
   server: {
     ipv4: string;
     ipv6: string;
+    // Hostname the IP's single PTR resolves to. A property of the HOST, not
+    // of an address domain: one server answering for several domains still
+    // has exactly one reverse record, and it has to match the name Stalwart
+    // HELOs as, or forward-confirmed reverse DNS fails at every receiver.
+    ptr: string;
   };
   dkim: {
     ed25519: string;
@@ -132,6 +169,13 @@ interface Config {
     url: string;
     token: string;
     cookie: string;
+    // Basic-auth alternative to `token`. The management API accepts the
+    // fallback-admin credentials directly — the same ones stalwart-configure
+    // uses — which avoids minting an API token by hand. Only reachable
+    // without a session cookie when talking to Stalwart directly rather than
+    // through Caddy, whose /api/* route sits behind oauth2-proxy.
+    adminUser: string;
+    adminPassword: string;
   };
   hetzner: {
     server: string;
@@ -149,18 +193,41 @@ function cliOpt(name: string): string {
   return "";
 }
 
-function loadConfig(): Config {
-  const scriptDir = new URL(".", import.meta.url).pathname;
-  const configPath = cliOpt("config") || `${scriptDir}dns.toml`;
+// Loaded once: every domain shares the same file, and re-reading it per
+// domain would let the config change underneath a multi-domain run.
+const SCRIPT_DIR = new URL(".", import.meta.url).pathname;
 
-  let toml: Record<string, Record<string, string>> = {};
+function loadToml(): Record<string, Record<string, string>> {
+  const configPath = cliOpt("config") || `${SCRIPT_DIR}dns.toml`;
   try {
-    toml = parseTOML(Deno.readTextFileSync(configPath));
+    return parseTOML(Deno.readTextFileSync(configPath));
   } catch {
-    // No config file — rely on env/CLI
+    return {}; // No config file — rely on env/CLI
   }
+}
 
-  const envFiles = loadEnvFiles(scriptDir);
+const TOML = loadToml();
+const ENV_FILES = loadEnvFiles(SCRIPT_DIR);
+
+// Every [domain] / [domain.<name>] table, in file order, as
+// [sectionName, org] pairs. A table without an `org` key is not a domain.
+function domainSections(): Array<[string, string]> {
+  return Object.entries(TOML)
+    .filter(([name]) => name === "domain" || name.startsWith("domain."))
+    .map(([name, table]) => [name, table.org ?? ""] as [string, string])
+    .filter(([, org]) => org !== "");
+}
+
+function configuredDomains(): string[] {
+  return domainSections().map(([, org]) => org);
+}
+
+// `org` selects which [domain.*] table is read. It is passed in rather than
+// discovered here so that one multi-domain run cannot half-switch domains.
+function loadConfig(org: string): Config {
+  const sections = domainSections();
+  const match = sections.find(([, candidate]) => candidate === org);
+  const section = match?.[0] ?? "domain";
 
   // Helper: CLI > env file > process env > TOML > default
   const envGet = (key: string): string => {
@@ -168,32 +235,57 @@ function loadConfig(): Config {
   };
   const get = (cli: string, envKey: string, tomlSection: string, tomlKey: string, fallback = ""): string =>
     cliOpt(cli) ||
-    envFiles[envKey] ||
+    ENV_FILES[envKey] ||
     envGet(envKey) ||
-    toml[tomlSection]?.[tomlKey] ||
+    TOML[tomlSection]?.[tomlKey] ||
     fallback;
 
-  const org = get("domain", "ORG_DOMAIN", "domain", "org", "halogenos.org");
+  // Per-domain keys first. A global [dkim] table is only safe when there is
+  // a single domain to attribute it to — otherwise it would publish one
+  // domain's public key under every other domain's selector.
+  const globalDkim = (key: string): string => {
+    const value = get("", key === "ed25519" ? "DKIM_ED25519" : "DKIM_RSA", "dkim", key);
+    if (value && sections.length > 1) {
+      throw new Error(
+        `A global [dkim] table (or DKIM_${key.toUpperCase()}) is set, but ${sections.length} domains are ` +
+          `configured. DKIM keys are per-domain: move them into the ` +
+          `[${section}] table as dkim_${key}, or let them be fetched from Stalwart.`,
+      );
+    }
+    return value;
+  };
+
+  const mail = get("mail", "MAIL_DOMAIN", section, "mail", `mail.${org}`);
+
+  // The first configured domain owns the reverse record, matching Stalwart's
+  // server.hostname (the first entry of foundrix.services.stalwart.domains).
+  // Falls back to this domain's own mail host so a single-domain run behaves
+  // exactly as it did before.
+  const [firstSection, firstOrg] = domainSections()[0] ?? ["", ""];
+  const defaultPtr = firstOrg ? TOML[firstSection]?.mail || `mail.${firstOrg}` : mail;
 
   return {
     domain: {
       org,
-      mail: get("mail", "MAIL_DOMAIN", "domain", "mail", `mail.${org}`),
-      sso: get("sso", "SSO_DOMAIN", "domain", "sso"),
-      webmail: get("webmail", "WEBMAIL_DOMAIN", "domain", "webmail"),
+      mail,
+      sso: get("sso", "SSO_DOMAIN", section, "sso"),
+      webmail: get("webmail", "WEBMAIL_DOMAIN", section, "webmail"),
     },
     server: {
       ipv4: get("ipv4", "SERVER_IPV4", "server", "ipv4"),
       ipv6: get("ipv6", "SERVER_IPV6", "server", "ipv6"),
+      ptr: get("ptr", "SERVER_PTR", "server", "ptr", defaultPtr),
     },
     dkim: {
-      ed25519: get("", "DKIM_ED25519", "dkim", "ed25519"),
-      rsa: get("", "DKIM_RSA", "dkim", "rsa"),
+      ed25519: TOML[section]?.dkim_ed25519 || globalDkim("ed25519"),
+      rsa: TOML[section]?.dkim_rsa || globalDkim("rsa"),
     },
     stalwart: {
       url: get("", "STALWART_URL", "stalwart", "url"),
       token: get("", "STALWART_TOKEN", "stalwart", "token"),
       cookie: get("", "STALWART_COOKIE", "stalwart", "cookie"),
+      adminUser: get("", "STALWART_ADMIN_USER", "stalwart", "adminUser", "admin"),
+      adminPassword: get("", "STALWART_ADMIN_PASSWORD", "stalwart", "adminPassword"),
     },
     hetzner: {
       server: get("", "HCLOUD_SERVER", "hetzner", "server"),
@@ -204,6 +296,19 @@ function loadConfig(): Config {
       hcloudToken: get("", "HCLOUD_TOKEN", "", ""),
     },
   };
+}
+
+// Print the plan instead of performing it. Every mutating call in apply mode
+// is gated on this, so a dry run cannot write to Cloudflare or Hetzner.
+const DRY_RUN = Deno.args.includes("--dry-run");
+const dry = (label: string): string => (DRY_RUN ? `would ${label}` : label);
+
+// Whether THIS domain's run is the one that may touch the reverse record.
+// Without it, `--domain all` sets the same IP's PTR once per domain and the
+// last one wins — leaving the host reverse-resolving to a name it never
+// HELOs as.
+function ownsPtr(cfg: Config): boolean {
+  return cfg.domain.mail === cfg.server.ptr;
 }
 
 // ─── Hetzner: resolve server IPs ────────────────────────────────────────────
@@ -377,7 +482,11 @@ interface StalwartDnsRecord {
 }
 
 async function fetchStalwartRecords(cfg: Config): Promise<DesiredRecord[]> {
-  const headers: Record<string, string> = { Authorization: `Bearer ${cfg.stalwart.token}` };
+  const headers: Record<string, string> = {
+    Authorization: cfg.stalwart.adminPassword
+      ? `Basic ${btoa(`${cfg.stalwart.adminUser}:${cfg.stalwart.adminPassword}`)}`
+      : `Bearer ${cfg.stalwart.token}`,
+  };
   if (cfg.stalwart.cookie) headers.Cookie = `_oauth2_proxy=${cfg.stalwart.cookie}`;
   const resp = await fetch(`${cfg.stalwart.url}/api/dns/records/${encodeURIComponent(cfg.domain.org)}`, { headers });
   if (!resp.ok) {
@@ -432,14 +541,79 @@ async function fetchStalwartRecords(cfg: Config): Promise<DesiredRecord[]> {
 async function buildRecords(cfg: Config): Promise<DesiredRecord[]> {
   const infra = buildInfraRecords(cfg);
 
-  if (cfg.stalwart.url && cfg.stalwart.token) {
-    console.log(`Fetching mail DNS records from Stalwart (${cfg.stalwart.url})...`);
-    const stalwart = await fetchStalwartRecords(cfg);
-    console.log(`  Got ${stalwart.length} records from Stalwart`);
-    return [...infra, ...stalwart];
+  // Stand up the host without cutting mail over to it. The excluded records
+  // are precisely the ones that move live mail: MX reroutes delivery, the
+  // SPF record is matched on its `v=spf1` prefix and so OVERWRITES whatever
+  // authorises the current server, and DMARC p=reject turns the resulting
+  // failures into rejections. The included ones are new names nothing
+  // currently routes to, plus what ACME needs to issue certificates.
+  if (Deno.args.includes("--infra-only")) {
+    // Addresses only. Two things among the infra records look harmless and
+    // are not, while another server is still live:
+    //
+    //   _mta-sts TXT — ADVERTISES the policy. The policy this host serves
+    //     says `mode: enforce` and lists only its own hostnames, so a sender
+    //     that fetched and cached it while the MX still pointed elsewhere
+    //     would refuse to deliver to the old server.
+    //   _autodiscover / _carddavs / _caldavs SRV — point mail clients at
+    //     this host, which has no mailboxes until the migration runs.
+    //
+    // The A/AAAA records for mta-sts, autoconfig and autodiscover DO stay:
+    // ACME needs them to issue the certificates, and a name that resolves
+    // but is advertised nowhere changes nothing for anyone.
+    const addresses = infra.filter((r) => r.type === "A" || r.type === "AAAA");
+    console.log(
+      `  infra-only: addresses only, ${infra.length - addresses.length} record(s) withheld ` +
+        "(MX, SPF, DMARC, TLSRPT, DKIM, _mta-sts TXT, client SRV)",
+    );
+    return addresses;
   }
 
-  return [...infra, ...buildMailFallbackRecords(cfg)];
+  const mail = cfg.stalwart.url && (cfg.stalwart.token || cfg.stalwart.adminPassword)
+    ? await (async () => {
+        console.log(`Fetching mail DNS records from Stalwart (${cfg.stalwart.url})...`);
+        const stalwart = await fetchStalwartRecords(cfg);
+        console.log(`  Got ${stalwart.length} records from Stalwart`);
+        return stalwart;
+      })()
+    : buildMailFallbackRecords(cfg);
+
+  // Publishing DKIM ahead of the cutover is safe on its own: a DKIM record
+  // only authorises signatures on mail that claims to come from this domain.
+  // It reroutes nothing and invalidates nothing already published, so the new
+  // server's signatures verify from the moment it starts sending.
+  if (Deno.args.includes("--dkim-only")) {
+    const dkim = mail.filter((r) => r.name.includes("._domainkey."));
+    console.log(`  dkim-only: ${dkim.length} DKIM record(s), everything else withheld`);
+    if (dkim.length === 0) {
+      console.error(
+        "  No DKIM records found. Either set [stalwart] url + adminPassword (or token)\n" +
+          "  so they can be fetched from the live server, or put dkim_ed25519 / dkim_rsa\n" +
+          "  in this domain's [domain.*] table.",
+      );
+    }
+    return dkim;
+  }
+
+  const all = [...infra, ...mail];
+
+  // Publishing the MTA-STS TXT is the one part of a cutover that cannot be
+  // walked back quickly: a sender that fetches the policy caches it for
+  // max_age and, in enforce mode, refuses to deliver anywhere the policy does
+  // not name — including the old server it was reaching a minute ago. Held
+  // back, the MX can move first and be proven before senders are told to
+  // insist on it.
+  //
+  // The mta-sts.<domain> A/AAAA records stay: they are what the policy is
+  // eventually served over, and a name that resolves but is advertised
+  // nowhere changes nothing.
+  if (Deno.args.includes("--no-mta-sts")) {
+    const kept = all.filter((r) => !r.name.startsWith("_mta-sts."));
+    console.log(`  no-mta-sts: ${all.length - kept.length} record(s) withheld`);
+    return kept;
+  }
+
+  return all;
 }
 
 // ─── Print mode ─────────────────────────────────────────────────────────────
@@ -472,9 +646,14 @@ function printRecords(cfg: Config, records: DesiredRecord[]): void {
   }
 
   if (cfg.server.ipv4) {
-    console.log(`── PTR records (set via hosting provider) ──`);
-    console.log(`  PTR\t${cfg.server.ipv4}\t${cfg.domain.mail}`);
-    if (cfg.server.ipv6) console.log(`  PTR\t${cfg.server.ipv6}\t${cfg.domain.mail}`);
+    if (ownsPtr(cfg)) {
+      console.log(`── PTR records (set via hosting provider) ──`);
+      console.log(`  PTR\t${cfg.server.ipv4}\t${cfg.server.ptr}`);
+      if (cfg.server.ipv6) console.log(`  PTR\t${cfg.server.ipv6}\t${cfg.server.ptr}`);
+    } else {
+      console.log(`── PTR records ──`);
+      console.log(`  (not this domain's to set — the IP's single PTR is ${cfg.server.ptr})`);
+    }
     console.log();
   }
 
@@ -594,21 +773,38 @@ function cfHeaders(token: string): Record<string, string> {
 
 async function cfResolveZoneId(token: string, domain: string): Promise<string> {
   console.log(`Resolving Cloudflare zone ID for ${domain}...`);
-  const resp = await fetch(
-    `https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(domain)}`,
-    { headers: cfHeaders(token) },
+
+  // A domain is not always a zone: records for accounts.example.com live in
+  // the example.com zone, and asking Cloudflare for a zone by that name
+  // returns nothing. Walk up the labels until one matches.
+  const labels = domain.split(".");
+  const candidates: string[] = [];
+  for (let i = 0; i + 1 < labels.length; i++) {
+    candidates.push(labels.slice(i).join("."));
+  }
+
+  const errors: unknown[] = [];
+  for (const candidate of candidates) {
+    const resp = await fetch(
+      `https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(candidate)}`,
+      { headers: cfHeaders(token) },
+    );
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "(no body)");
+      throw new Error(`Cloudflare zones API: ${resp.status} ${body}`);
+    }
+    const json = (await resp.json()) as { success: boolean; result: { id: string }[]; errors: unknown[] };
+    if (json.success && json.result.length > 0) {
+      const zoneId = json.result[0].id;
+      console.log(`Zone ID: ${zoneId}${candidate === domain ? "" : ` (zone ${candidate})`}`);
+      return zoneId;
+    }
+    errors.push(...(json.errors ?? []));
+  }
+
+  throw new Error(
+    `Could not find a Cloudflare zone for '${domain}' (tried ${candidates.join(", ")}): ${JSON.stringify(errors)}`,
   );
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => "(no body)");
-    throw new Error(`Cloudflare zones API: ${resp.status} ${body}`);
-  }
-  const json = (await resp.json()) as { success: boolean; result: { id: string }[]; errors: unknown[] };
-  if (!json.success || json.result.length === 0) {
-    throw new Error(`Could not find Cloudflare zone for '${domain}': ${JSON.stringify(json.errors)}`);
-  }
-  const zoneId = json.result[0].id;
-  console.log(`Zone ID: ${zoneId}`);
-  return zoneId;
 }
 
 async function cfRequest(token: string, base: string, method: string, path: string, body?: unknown): Promise<unknown> {
@@ -697,7 +893,9 @@ async function applyRecords(cfg: Config, desired: DesiredRecord[]): Promise<void
   const existing = await cfListRecords(token, cfBase);
   console.log(`Found ${existing.length} existing records in zone`);
 
-  await backupRecords(existing);
+  // A dry run writes nothing at all, backup included — there is no change to
+  // roll back, and a stray snapshot in dns-backups/ would suggest otherwise.
+  if (!DRY_RUN) await backupRecords(existing);
 
   const stats = { ok: 0, created: 0, updated: 0, deleted: 0, failed: 0 };
 
@@ -708,9 +906,11 @@ async function applyRecords(cfg: Config, desired: DesiredRecord[]): Promise<void
     for (const dupe of dupes) {
       if (dupe.id === keep.id) continue;
       try {
-        console.log(`  dedup  ${dupe.type}\t${dupe.name}\t${dupe.content} → deleted`);
-        await cfRequest(token, cfBase, "DELETE", `/${dupe.id}`);
-        existing.splice(existing.indexOf(dupe), 1);
+        console.log(`  ${dry("dedup")}  ${dupe.type}\t${dupe.name}\t${dupe.content} → deleted`);
+        if (!DRY_RUN) {
+          await cfRequest(token, cfBase, "DELETE", `/${dupe.id}`);
+          existing.splice(existing.indexOf(dupe), 1);
+        }
         stats.deleted++;
       } catch (e) {
         console.error(`  FAIL   dedup ${dupe.type}\t${dupe.name}: ${e instanceof Error ? e.message : e}`);
@@ -747,12 +947,13 @@ async function applyRecords(cfg: Config, desired: DesiredRecord[]): Promise<void
 
     try {
       if (match) {
-        console.log(`  ${progress} upd  ${rec.type}\t${rec.name}\t${rec.content}`);
-        await cfRequest(token, cfBase, "PUT", `/${match.id}`, body);
+        console.log(`  ${progress} ${dry("upd")}  ${rec.type}\t${rec.name}\t${rec.content}`);
+        console.log(`         ${DRY_RUN ? `was: ${match.content}` : ""}`.trimEnd());
+        if (!DRY_RUN) await cfRequest(token, cfBase, "PUT", `/${match.id}`, body);
         stats.updated++;
       } else {
-        console.log(`  ${progress} add  ${rec.type}\t${rec.name}\t${rec.content}`);
-        await cfRequest(token, cfBase, "POST", "", body);
+        console.log(`  ${progress} ${dry("add")}  ${rec.type}\t${rec.name}\t${rec.content}`);
+        if (!DRY_RUN) await cfRequest(token, cfBase, "POST", "", body);
         stats.created++;
       }
     } catch (e) {
@@ -762,8 +963,14 @@ async function applyRecords(cfg: Config, desired: DesiredRecord[]): Promise<void
     }
   }
 
-  // Hetzner PTR
-  if (cfg.secrets.hcloudToken) {
+  // Hetzner PTR — only from the domain that owns it, see ownsPtr(). Skipped
+  // entirely for --dkim-only: that mode publishes signing keys, and the
+  // reverse record is not its business.
+  if (Deno.args.includes("--dkim-only")) {
+    // nothing to do
+  } else if (cfg.secrets.hcloudToken && !ownsPtr(cfg)) {
+    console.log(`\nPTR left alone: the IP's single reverse record belongs to ${cfg.server.ptr}.`);
+  } else if (cfg.secrets.hcloudToken) {
     console.log("\nSetting PTR records via Hetzner Cloud API...");
     let serverId = hetznerServerId;
     if (!serverId) {
@@ -778,20 +985,24 @@ async function applyRecords(cfg: Config, desired: DesiredRecord[]): Promise<void
     if (serverId) {
       const ips = [cfg.server.ipv4, ...(cfg.server.ipv6 ? [cfg.server.ipv6] : [])];
       for (const ip of ips) {
+        if (DRY_RUN) {
+          console.log(`  would set PTR\t${ip} → ${cfg.server.ptr}`);
+          continue;
+        }
         try {
           const resp = await fetch(
             `https://api.hetzner.cloud/v1/servers/${serverId}/actions/change_dns_ptr`,
             {
               method: "POST",
               headers: { Authorization: `Bearer ${cfg.secrets.hcloudToken}`, "Content-Type": "application/json" },
-              body: JSON.stringify({ ip, dns_ptr: cfg.domain.mail }),
+              body: JSON.stringify({ ip, dns_ptr: cfg.server.ptr }),
             },
           );
           if (!resp.ok) {
             console.error(`  FAIL PTR\t${ip}: HTTP ${resp.status}`);
             stats.failed++;
           } else {
-            console.log(`  ok   PTR\t${ip} → ${cfg.domain.mail}`);
+            console.log(`  ok   PTR\t${ip} → ${cfg.server.ptr}`);
           }
         } catch (e) {
           console.error(`  FAIL PTR\t${ip}: ${e instanceof Error ? e.message : e}`);
@@ -801,23 +1012,29 @@ async function applyRecords(cfg: Config, desired: DesiredRecord[]): Promise<void
     }
   }
 
+  // Past tense only when something actually happened: the counters are
+  // incremented either way, and "2 created" after a dry run reads as though
+  // the zone was written to.
   console.log(`\n── Summary ──`);
-  console.log(`  ${stats.ok} unchanged, ${stats.created} created, ${stats.updated} updated, ${stats.deleted} deduped, ${stats.failed} failed`);
+  console.log(
+    DRY_RUN
+      ? `  ${stats.ok} unchanged, ${stats.created} to create, ${stats.updated} to update, ` +
+        `${stats.deleted} to dedupe, ${stats.failed} failed`
+      : `  ${stats.ok} unchanged, ${stats.created} created, ${stats.updated} updated, ` +
+        `${stats.deleted} deduped, ${stats.failed} failed`,
+  );
 
   if (stats.failed > 0) {
     console.error(`\n${stats.failed} operation(s) failed.`);
     Deno.exit(1);
   }
-  console.log("\nDone.");
+  console.log(DRY_RUN ? "\nDry run — nothing was written." : "\nDone.");
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────────
 
-try {
-  const MODE = Deno.args[0];
-  if (!MODE || !["print", "check", "apply"].includes(MODE)) usage();
-
-  const cfg = loadConfig();
+async function runForDomain(org: string, MODE: string): Promise<void> {
+  const cfg = loadConfig(org);
   await resolveServerIPs(cfg);
 
   if (!cfg.server.ipv4 && MODE !== "print") {
@@ -844,6 +1061,55 @@ try {
     case "apply":
       await applyRecords(cfg, desired);
       break;
+  }
+}
+
+try {
+  const MODE = Deno.args[0];
+  if (!MODE || !["print", "check", "apply"].includes(MODE)) usage();
+
+  // Required, with no fallback: this script's apply mode writes to whichever
+  // zone it is pointed at, so the domain is never inferred.
+  if (Deno.args.includes("--infra-only") && Deno.args.includes("--dkim-only")) {
+    console.error("--infra-only and --dkim-only are mutually exclusive: their record sets are disjoint.");
+    Deno.exit(1);
+  }
+
+  const requested = cliOpt("domain");
+  const available = configuredDomains();
+
+  if (!requested) {
+    console.error(
+      "--domain is required. Pass an address domain, or 'all' for every one configured.\n" +
+        (available.length
+          ? `  Configured: ${available.join(", ")}`
+          : "  No [domain.*] tables found in dns.toml."),
+    );
+    Deno.exit(1);
+  }
+
+  const targets = requested === "all" ? available : [requested];
+
+  if (targets.length === 0) {
+    console.error("No domains to act on: 'all' was given but dns.toml declares none.");
+    Deno.exit(1);
+  }
+
+  // A domain named explicitly need not be in dns.toml (CLI/env can supply
+  // everything), but a typo'd one would otherwise be acted on silently.
+  if (requested !== "all" && available.length > 0 && !available.includes(requested)) {
+    console.error(
+      `Domain '${requested}' is not in dns.toml. Configured: ${available.join(", ")}\n` +
+        "  Pass --config for a different file, or add a [domain.<name>] table.",
+    );
+    Deno.exit(1);
+  }
+
+  for (const [index, org] of targets.entries()) {
+    if (targets.length > 1) {
+      console.log(`\n${"═".repeat(70)}\n  ${org}  (${index + 1}/${targets.length})\n${"═".repeat(70)}`);
+    }
+    await runForDomain(org, MODE);
   }
 } catch (e) {
   console.error(`\nFatal: ${e instanceof Error ? e.message : e}`);
