@@ -119,6 +119,11 @@ async function sync(
         "--automap", "--syncinternaldates",
         "--exclude", "(?i)spam|junk|trash",
         "--nofoldersizes",
+        // No log files: imapsync would write transcripts of mail metadata
+        // into LOG_imapsync/ under the current directory. Everything worth
+        // seeing is on stdout; a file holding message subjects and addresses
+        // must not appear wherever this happens to be run from.
+        "--nolog",
         ...(dryRun ? ["--dry"] : []),
       ],
       stdout: "inherit",
