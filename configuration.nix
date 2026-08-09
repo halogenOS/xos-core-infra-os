@@ -25,6 +25,8 @@ in
     foundrixModules.services.zitadel
     foundrixModules.services.stalwart
     # foundrixModules.services.webmail
+    foundrixModules.services.backup.smb
+    foundrixModules.services.backup.postgres
     ./home.nix
     ./caddy.nix
     ./options.nix
@@ -260,6 +262,14 @@ in
   #   enable = true;
   #   domain = config.custom.webmailDomain;
   # };
+
+  # Nightly /var backup: btrfs snapshots replicated to an SMB share holding a
+  # loop-mounted btrfs image. Which server and share is an operator fact,
+  # collected by operator-secrets at first boot — not configured here. A
+  # logical dump of the Zitadel database rides inside each snapshot, because a
+  # copied Postgres data directory alone is not a restorable database.
+  foundrix.services.backup.smb.enable = true;
+  foundrix.services.backup.postgres.databases = [ "zitadel" ];
 
   # Dynamic DNS resolution for nftables
   foundrix.services.nftables-dns = {
